@@ -11,6 +11,11 @@
   heyhuman.py resume --run game-1         after a crash: wait on the open question, no new link
   heyhuman.py events --run game-1         print the run's event stream
 
+  heyhuman.py listen <session>            stream the session's events (picks, keystrokes, Try again,
+                                          More like this, payloads, the answer) as JSON lines on stdout
+  heyhuman.py push <session> --js FILE    run JS inside the open page's sandboxed form (or --html FILE
+                                          to replace the form body); --reply-to SEQ links it to an event
+
   heyhuman.py serve --local [--public-url URL]            run the whole stack as one local process
 
 Env: HEYHUMAN_AGENT_URL (stack output AgentUrl, or http://127.0.0.1:8787 when local), plus
@@ -214,8 +219,50 @@ def load_form(args: argparse.Namespace) -> str:
     return sys.stdin.read() if args.html == "-" else open(args.html, encoding="utf-8").read()
 
 
-def topic_for(session: str) -> str:
-    return f"{os.environ.get('HEYHUMAN_TOPIC_PREFIX', 'heyhuman')}/{session}/response"
+def topic_for(session: str, channel: str = "response") -> str:
+    return f"{os.environ.get('HEYHUMAN_TOPIC_PREFIX', 'heyhuman')}/{session}/{channel}"
+
+
+def wake_on_mqtt(topic: str, wake: threading.Event) -> None:
+    """Best effort: an up-topic message wakes the listen loop early. Polling is the source of truth."""
+    if os.environ.get("HEYHUMAN_MQTT_URL") or urllib.parse.urlparse(agent_url()).hostname not in ("127.0.0.1", "localhost", "::1"):
+        def loop() -> None:
+            while True:
+                got, box = threading.Event(), {}
+                mqtt_listen(topic, got, box)
+                if not got.is_set():
+                    return  # MQTT unavailable; polling only
+                wake.set()
+        threading.Thread(target=loop, daemon=True).start()
+
+
+def listen(session: str, after: int, poll: float, timeout: int, follow: bool) -> int:
+    """Print every event after `after` as one JSON line; exit 0 on the answer, 2 on expiry or timeout."""
+    wake = threading.Event()
+    wake_on_mqtt(topic_for(session, "up"), wake)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for e in signed("GET", f"{agent_url()}/sessions/{session}/events?after={after}")["events"]:
+            after = e["seq"]
+            print(json.dumps(e), flush=True)
+            if e["type"] == "AnswerAccepted" and not follow:
+                return 0
+        if signed("GET", f"{agent_url()}/sessions/{session}")["status"] == "expired":
+            print("[heyhuman] expired", file=sys.stderr)
+            return 2
+        wake.wait(timeout=poll)
+        wake.clear()
+    print("[heyhuman] timed out", file=sys.stderr)
+    return 2
+
+
+def push(session: str, kind: str, path: str, reply_to: int | None) -> int:
+    body = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    req: dict[str, Any] = {"kind": kind, "body": body}
+    if reply_to is not None:
+        req["reply_to"] = reply_to
+    print(json.dumps(signed("POST", f"{agent_url()}/sessions/{session}/down", req)))
+    return 0
 
 
 def main() -> int:
@@ -253,6 +300,18 @@ def main() -> int:
     e.add_argument("--run", required=True)
     s = sub.add_parser("status")
     s.add_argument("session")
+    li = sub.add_parser("listen", help="stream a session's events as JSON lines")
+    li.add_argument("session")
+    li.add_argument("--after", type=int, default=0, help="start after this seq")
+    li.add_argument("--poll", type=float, default=1.0)
+    li.add_argument("--timeout", type=int, default=3600)
+    li.add_argument("--follow", action="store_true", help="keep going after the answer")
+    pu = sub.add_parser("push", help="send a JS or HTML payload to the open page")
+    pu.add_argument("session")
+    g = pu.add_mutually_exclusive_group(required=True)
+    g.add_argument("--js", help="file (or -) with JavaScript to run inside the sandboxed form")
+    g.add_argument("--html", help="file (or -) with HTML that replaces the form body")
+    pu.add_argument("--reply-to", type=int, help="seq of the event this payload answers")
     sv = sub.add_parser("serve", help="run HeyHuman locally")
     sv.add_argument("--local", action="store_true", required=True)
     args, rest = ap.parse_known_args()
@@ -264,6 +323,13 @@ def main() -> int:
         serve_main(rest)
         return 0
 
+    if args.cmd == "listen":
+        try:
+            return listen(args.session, args.after, args.poll, args.timeout, args.follow)
+        except KeyboardInterrupt:
+            return 130
+    if args.cmd == "push":
+        return push(args.session, "js" if args.js else "html", args.js or args.html, args.reply_to)
     if args.cmd == "status":
         print(json.dumps(signed("GET", f"{agent_url()}/sessions/{args.session}"), indent=2))
         return 0

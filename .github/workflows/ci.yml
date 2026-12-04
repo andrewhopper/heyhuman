@@ -15,6 +15,6 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
       - run: python -m pip install -r infra/cdk/requirements.txt boto3 "moto[dynamodb]" pytest "mcp>=2" paho-mqtt
-      - run: python -m pytest -q tests/test_handlers.py tests/test_stack.py packages/mcp-server/tests
+      - run: python -m pytest -q tests/test_handlers.py tests/test_channel.py tests/test_channel_local_e2e.py tests/test_mqtt_js.py tests/test_stack.py packages/mcp-server/tests
       - run: cd infra/cdk && npx --yes aws-cdk@2 synth --quiet
         env: { CDK_DEFAULT_ACCOUNT: "111111111111", CDK_DEFAULT_REGION: "us-east-1" }
