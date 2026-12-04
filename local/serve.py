@@ -75,12 +75,13 @@ def make_handler():
             return bool(key) and hmac.compare_digest(got, f"Bearer {key}")
 
         def _go(self, method: str) -> None:
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
             n = int(self.headers.get("content-length") or 0)
             if n > MAX_BODY:
                 self.send_error(413)
                 return
-            event = {"rawPath": path, "requestContext": {"http": {"method": method}}, "body": self.rfile.read(n).decode() if n else None}
+            event = {"rawPath": path, "rawQueryString": query, "headers": {k.lower(): v for k, v in self.headers.items()},
+                     "requestContext": {"http": {"method": method}}, "body": self.rfile.read(n).decode() if n else None}
             if path.startswith(("/sessions", "/runs")):
                 if not self._agent_allowed():
                     self.send_error(403, "agent routes need loopback or HEYHUMAN_AGENT_KEY")

@@ -35,3 +35,27 @@
 
 1. `SessionCreated` holds the form HTML and the token hash, the same data as the session record, for 7 days.
 2. Run streams hold whatever the agent writes (8 KB per event). Any principal with the agent policy can read every run.
+
+## Bidirectional channel (spike, `feat/bidirectional-channel`)
+
+The page streams events to the agent while the human works, and the agent pushes JS or HTML back
+into the form. New attack surface and what limits it:
+
+| Surface | Risk | Mitigation |
+|---|---|---|
+| `POST /f/{id}/events` (public) | Anyone could inject fake page events, or flood the stream | Needs the **events token**: a second 256-bit token minted with the answer token, in the same URL fragment, stored only as a hash. It cannot answer (different hash) and does not consume the answer token. Events are validated: known keys, primitives only, 1 KB each; `action` only `regenerate` / `more_like_this` with `source: host`. A session stream stops at 2,000 events (429). The host page also drops events past 10 per second. |
+| Keystrokes leave the device as they are typed | Text the human types and deletes still reaches the agent and the event log (7 days) | Inputs of `type=password` are never captured. Input events are debounced (250 ms). **Do not put secrets in forms**, as before. The host labels events `source: form` or `source: host`, but this is a label, not proof: both come from the same page. |
+| `POST /f/{id}/down-token` | Minting credentials for a session | Needs the events token and an open session. The credential is random (256-bit), stored as a hash, lives at most 15 minutes and never past the session. Minting a new one replaces the old one. Recorded as `DownCredentialIssued` (hash only). |
+| Down credential (`GET /f/{id}/down`, IoT custom authorizer) | Reading or writing other sessions' traffic | Read-only and session-bound. Over HTTP it reads only this session's `PayloadPushed` events. In IoT Core the authorizer returns a policy for exactly `iot:Connect` on `client/{prefix}-down-{id}-*`, and `iot:Subscribe` / `iot:Receive` on `{prefix}/{id}/down`. There is no `iot:Publish` and no wildcard; the session ID is checked against a strict pattern before it goes into an ARN. It cannot answer, post events or mint. Once the session is answered or expired, the authorizer denies new connections. |
+| IoT authorizer with token signing disabled | Anyone can make IoT Core invoke the authorizer Lambda (cost, noise) | The check is a hash compare against one `GetItem`, and the role can only `dynamodb:GetItem` on the sessions table. Set `-c authorizerConcurrency=N` to cap it with reserved concurrency (not the default: new accounts may not have spare concurrency). Signing would only pre-filter junk; see open items. |
+| Existing MQTT connections after the session closes | An open connection keeps receiving for a while | IoT Core re-runs the authorizer every 5 minutes (`refreshAfterInSeconds`) and disconnects at the credential's end, so the window is at most about 5 minutes. Payloads after the answer are refused anyway (`POST /sessions/{id}/down` returns 410). |
+| `POST /sessions/{id}/down` (agent, SigV4) | Arbitrary code into the human's page | Agent JS runs **only inside the sandboxed iframe** (`sandbox="allow-scripts"`, no `allow-same-origin`, CSP `connect-src 'none'`, no `unsafe-eval`). The host page passes payloads by `postMessage` and never evaluates them. Injected JS can redraw the form, but it cannot read the tokens, reach the network (tested in Chrome) or answer without the host's confirm bar. Kind `js` or `html` only, 32 KB at most. Every payload is recorded in full in the session stream (`PayloadPushed`, with sha256) before it is published. |
+| Host page connects to IoT Core | Wider host CSP | `connect-src` adds only `wss://<this account's IoT endpoint>`, and only when the stack has the authorizer. |
+| `GET /sessions/{id}/events` (agent) | Reading the stream | Same trust as before: any principal with the agent policy (known gap 2). Stored hashes are removed from the response. |
+
+Still open for the channel:
+
+1. Not run against real IoT Core. The authorizer event shape (MQTT username with the `?x-amz-customauthorizer-name=` suffix, base64 password) and the browser's MQTT-over-WebSocket connect follow the AWS docs. They are tested with a fake event and a fake WebSocket only.
+2. Agent JS inside the sandbox can still navigate its own frame to another URL (CSP has no `navigate-to`), which could leak what the form shows. This is the same as for agent HTML today. The confirm bar, the tokens and the host page are not affected.
+3. The worker passes page events (including typed text) to a generator such as `claude -p`. Treat that text as untrusted input to the model.
+

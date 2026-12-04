@@ -1,0 +1,46 @@
+<!doctype html>
+<!-- requirements · bidirectional-channel · v1 · 5d338d · 2026-12-03 -->
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Requirements: HeyHuman live channel (v1 · 5d338d · 2026-12-03)</title>
+<style>
+body{font:15px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;background:#f5f0e6;color:#1a1a1a;max-width:960px;margin:24px auto;padding:0 16px}
+h1{font-size:22px}h2{font-size:17px;margin-top:28px;border-bottom:2px solid #1a1a1a}
+table{border-collapse:collapse;width:100%;background:#fffdf7}td,th{border:1px solid #d9d3c4;padding:6px 8px;vertical-align:top;text-align:left}
+th{background:#ebe4d4}code{font-size:13px}.src{color:#7a7466;font-size:13px}.stamp{color:#7a7466;font-size:12px}
+</style></head><body>
+<h1>HeyHuman live channel: requirements</h1>
+<p class="stamp">v1 · 5d338d · 2026-12-03 · spike on <code>feat/bidirectional-channel</code></p>
+<p class="src">Source: owner's request and the HeyHuman review decisions of 2026-12-03 (D1 to D6). The Test column names the test that checks each requirement.</p>
+
+<h2>Functional</h2>
+<table>
+<tr><th>ID</th><th>Requirement</th><th>Source</th><th>Test</th></tr>
+<tr><td>F1</td><td>Each pick and keystroke in the form posts to <code>POST /f/{id}/events</code>. It is stored as a <code>FormEvent</code> in <code>session#{id}</code> and published to <code>{prefix}/{id}/up</code>.</td><td>D1</td><td>test_form_event_is_recorded_published_and_streamed</td></tr>
+<tr><td>F2</td><td>Events are authorized by an events token, minted with the answer token and kept in the same fragment. The events token cannot answer, and using it does not consume the answer token.</td><td>D1</td><td>test_events_token_cannot_answer_and_does_not_consume_answer_token</td></tr>
+<tr><td>F3</td><td><code>heyhuman.py listen &lt;session&gt;</code> prints the session's events as JSON lines on stdout and exits 0 on the answer.</td><td>D1</td><td>test_page_event_listen_push_page_receives</td></tr>
+<tr><td>F4</td><td>Down channel on AWS: the page uses MQTT over WebSocket to IoT Core with a short-lived, per-session, subscribe-only credential, checked by an IoT custom authorizer.</td><td>D2</td><td>test_authorizer_allows_only_subscribe_and_receive_on_own_down_topic, test_mqtt_client_bytes</td></tr>
+<tr><td>F5</td><td>Down channel in local mode: <code>GET /f/{id}/down?after=seq</code> polling.</td><td>D2</td><td>test_push_records_payload_publishes_down_and_page_polls_it</td></tr>
+<tr><td>F6</td><td><code>heyhuman.py push &lt;session&gt; --js FILE | --html FILE</code> (SigV4 agent route) publishes to the down topic.</td><td>D3</td><td>test_page_event_listen_push_page_receives</td></tr>
+<tr><td>F7</td><td>A documented worker loop reads <code>listen</code> and calls <code>push</code>, so a Sonnet subagent can generate payloads. It works from any harness with a shell.</td><td>D3</td><td>test_worker_loop_answers_try_again_with_a_new_payload</td></tr>
+<tr><td>F8</td><td>Payloads are JS (or HTML) that runs inside the sandboxed iframe, relayed by the host page with <code>postMessage</code>.</td><td>D4</td><td>run_channel_check.py (Chrome)</td></tr>
+<tr><td>F9</td><td>Every page has Try again and More like this buttons. They emit <code>action: regenerate</code> and <code>action: more_like_this</code>.</td><td>D5</td><td>test_host_actions_try_again_and_more_like_this</td></tr>
+<tr><td>F10</td><td>The new event types <code>FormEvent</code>, <code>DownCredentialIssued</code> and <code>PayloadPushed</code> are in the session stream, and the projection rebuilds from it.</td><td>Requirements</td><td>test_session_rehydrates_with_down_credential</td></tr>
+</table>
+
+<h2>Non-functional</h2>
+<table>
+<tr><th>ID</th><th>Requirement</th><th>Source</th><th>Test</th></tr>
+<tr><td>N1</td><td>Agent JS never runs in the host page's origin. The iframe keeps <code>sandbox="allow-scripts"</code>, with no same-origin access, CSP <code>connect-src 'none'</code> and no <code>unsafe-eval</code>.</td><td>D4</td><td>test_host_page_has_buttons_and_never_runs_agent_js_in_host_origin; Chrome network probe</td></tr>
+<tr><td>N2</td><td>Size limits: 32 KB per payload, 1 KB per page event, 2,000 events per session stream.</td><td>D4</td><td>test_push_size_kind_and_closed_session, test_up_event_validation_and_size_limit, test_stream_cap_returns_429</td></tr>
+<tr><td>N3</td><td>Every payload is recorded in full (with its sha256) in the event stream before it is published.</td><td>D4</td><td>test_push_records_payload_publishes_down_and_page_polls_it</td></tr>
+<tr><td>N4</td><td>A down credential can neither publish nor read other sessions. It lives at most 15 minutes and never past the session. Only the newest credential is valid.</td><td>D2</td><td>test_down_credential_is_read_only_and_session_bound, test_down_credential_expires</td></tr>
+<tr><td>N5</td><td>Concurrent writers to one session stream get distinct, ordered seqs, and the one-time answer still holds.</td><td>Event sourcing</td><td>test_concurrent_writers_get_distinct_seqs</td></tr>
+<tr><td>N6</td><td>The authorizer role is limited to <code>dynamodb:GetItem</code> on the sessions table, and only IoT Core can invoke it.</td><td>Least privilege</td><td>test_down_authorizer_role_reads_one_table_and_cannot_publish</td></tr>
+<tr><td>N7</td><td>No CDK deploy and no AWS calls: synth and stack tests only.</td><td>Task</td><td>test_stack.py; <code>cdk synth</code></td></tr>
+</table>
+
+<h2>Diagrams and screens</h2>
+<p><img src="arch-2026-12-03-5d338d-v1.png" alt="Architecture" style="width:100%"></p>
+<p><img src="seq-2026-12-03-5d338d-v1.png" alt="Write and regenerate sequence" style="width:100%"></p>
+<p><img src="ui-2026-12-03-5d338d-v1-mobile.png" alt="Mobile" style="width:40%"> <img src="ui-2026-12-03-5d338d-v1-desktop.png" alt="Desktop" style="width:58%"></p>
+</body></html>

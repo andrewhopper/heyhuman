@@ -14,7 +14,8 @@ question. It also runs as one local Python process, or under Docker Compose.
 | Folder | What |
 |---|---|
 | `lambda/` `infra/cdk/` | The AWS stack (CDK) |
-| `cli/heyhuman.py` | Agent CLI: `ask`, `start`, `wait`, `resume`, `events`, `serve --local` |
+| `cli/heyhuman.py` | Agent CLI: `ask`, `start`, `wait`, `resume`, `events`, `listen`, `push`, `serve --local` |
+| `examples/live-worker/` | Worker loop: answers Try again / More like this with new payloads |
 | `local/` `docker-compose.yml` | Run without AWS |
 | `packages/` | MCP server, Claude Code skill, Kiro power |
 | `examples/tictactoe/` | The same game on HeyHuman, MCP Apps, A2UI, AG-UI and Vercel AI SDK UI, with Playwright tests |
@@ -28,6 +29,11 @@ agent ──SigV4──► AgentUrl  POST /sessions  → link with one-time toke
 you  ──link──►   HumanUrl  GET  /f/{id}          host page, strict CSP
                            GET  /f/{id}/content  agent HTML, sandboxed, no network
                            POST /f/{id}/answer   one-time, then published to IoT Core
+                           POST /f/{id}/events   live page events (events token), up topic
+                           POST /f/{id}/down-token  short-lived down credential
+                           GET  /f/{id}/down     agent payloads (polling path)
+agent ──SigV4──► AgentUrl  GET  /sessions/{id}/events  the session stream, for `listen`
+                           POST /sessions/{id}/down    push JS/HTML into the open form
 ```
 
 ### Architecture
@@ -108,6 +114,27 @@ python3 cli/heyhuman.py ask --html form.html --message "Deploy to prod?"
 The CLI prints the link on stderr, waits, and prints the answer on stdout. In the form, call
 `decide('value')` from any button. `make smoke` sends a tic-tac-toe board as a test.
 
+## Live channel (spike)
+
+While the human works on the form, every pick and keystroke streams back to the agent, and the
+agent can push JavaScript or HTML into the open form. Every page also has **Try again** and
+**More like this** buttons; they reach the agent as `action: regenerate` and `action: more_like_this`.
+
+```bash
+python3 cli/heyhuman.py listen <session>                 # JSON lines: FormEvent, PayloadPushed, AnswerAccepted
+python3 cli/heyhuman.py push <session> --js more.js      # runs inside the sandboxed form
+python3 cli/heyhuman.py push <session> --html form2.html --reply-to 7   # replaces the form body
+python3 examples/live-worker/worker.py <session> --generate "claude -p --model sonnet"
+```
+
+Up: the page posts to `/f/{id}/events` with the events token, which cannot answer. Each event is
+stored as a `FormEvent` and published to `heyhuman/{id}/up`. Down: on AWS the page subscribes to
+`heyhuman/{id}/down` over MQTT-over-WebSocket. Its credential is short-lived and checked by an IoT
+custom authorizer, which allows subscribing to that one topic only. Locally the page polls
+`/f/{id}/down`. Payloads run only inside the sandboxed iframe, which has no network access. Design
+docs: [`docs/feature/2026-12-03-bidirectional-channel-5d338d/`](docs/feature/2026-12-03-bidirectional-channel-5d338d/).
+Security: [SECURITY.md](SECURITY.md#bidirectional-channel-spike-featbidirectional-channel).
+
 ## Event-sourced state
 
 Every change is appended to an event table (`stream_id`, `seq`), in the same transaction as
@@ -115,7 +142,7 @@ the session record it changes:
 
 | Stream | Events |
 |---|---|
-| `session#{id}` | `SessionCreated`, `AnswerAccepted`, `AnswerPublished` |
+| `session#{id}` | `SessionCreated`, `FormEvent`, `DownCredentialIssued`, `PayloadPushed`, `AnswerAccepted`, `AnswerPublished` |
 | `run#{id}` | Whatever the agent records; the CLI writes `QuestionAsked` and `AnswerReceived` |
 
 If a session record is lost, the next read rebuilds it from its stream. If the agent dies
@@ -164,6 +191,7 @@ file itself has not been run, because this environment has no Docker daemon.
 and rehydration tests, and checks the synthesized stack. For the browser
 check, `python3 -I tests/browser/run_browser_check.py <out-dir>` drives a real Chrome through
 the host page, the sandboxed form and the confirm bar against a local server.
+`python3 -I tests/browser/run_channel_check.py <out-dir>` does the same for the live channel.
 
 ## Remove
 

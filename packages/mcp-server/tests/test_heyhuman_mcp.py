@@ -45,7 +45,8 @@ def server(tmp_path_factory):
 
 
 def answer(url: str, decision: str) -> int:
-    base, token = url.split("#t=")
+    base, frag = url.split("#", 1)
+    token = dict(p.split("=", 1) for p in frag.split("&"))["t"]
     req = urllib.request.Request(base + "/answer", method="POST", headers={"content-type": "application/json"},
                                  data=json.dumps({"token": token, "decision": decision}).encode())
     try:

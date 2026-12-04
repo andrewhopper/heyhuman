@@ -1,0 +1,53 @@
+# Copy provenance: feature bidirectional-channel · 5d338d · 2026-12-03 · v1
+# Status ladder: llm-gen -> reviewed -> approved -> human-written
+feature: bidirectional-channel
+short_uuid: 5d338d
+date: 2026-12-03
+strings:
+  - key: try_again
+    text: "Try again"
+    where: lambda/page.py STRINGS (host page button)
+    provenance: human-written
+    source: "owner's request, 2026-12-03: \"something like a try again button that would regenerate\""
+  - key: more_like_this
+    text: "More like this"
+    where: lambda/page.py STRINGS (host page button)
+    provenance: human-written
+    source: "owner's request, 2026-12-03: \"a more like this that would send new payloads\""
+  # Agent-facing strings (CLI help and errors, API errors). Visible to agents and operators, not on the human's page.
+  - key: cli_listen_help
+    text: "stream a session's events as JSON lines"
+    where: cli/heyhuman.py
+    provenance: llm-gen
+  - key: cli_push_help
+    text: "send a JS or HTML payload to the open page"
+    where: cli/heyhuman.py
+    provenance: llm-gen
+  - key: cli_expired
+    text: "[heyhuman] expired"
+    where: cli/heyhuman.py (listen)
+    provenance: llm-gen
+  - key: api_session_not_open
+    text: "session is not open"
+    where: lambda/human_handler.py, lambda/agent_handler.py
+    provenance: llm-gen
+  - key: api_event_limit
+    text: "this session has reached its event limit"
+    where: lambda/human_handler.py, lambda/agent_handler.py
+    provenance: llm-gen
+  - key: api_event_invalid
+    text: "event must be a small object (at most 1024 bytes) with source and kind"
+    where: lambda/human_handler.py
+    provenance: llm-gen
+  - key: api_push_invalid
+    text: "need kind (js or html) and a non-empty body"
+    where: lambda/agent_handler.py
+    provenance: llm-gen
+  - key: api_payload_too_large
+    text: "body is larger than 32768 bytes"
+    where: lambda/agent_handler.py
+    provenance: llm-gen
+  - key: api_reply_to_invalid
+    text: "reply_to must be the seq of the event this answers"
+    where: lambda/agent_handler.py
+    provenance: llm-gen

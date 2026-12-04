@@ -28,6 +28,8 @@ class Store(Protocol):
     def get(self, session_id: str) -> dict[str, Any] | None: ...
     def answer(self, session_id: str, token_hash: str, decision: str, at: int) -> bool: ...
     def append(self, stream: str, seq: int, kind: str, data: dict[str, Any], at: int) -> bool: ...
+    def append_next(self, stream: str, kind: str, data: dict[str, Any], at: int, max_seq: int | None = None) -> int | None: ...
+    def set_down(self, session_id: str, events_hash: str, down_hash: str, down_exp: int, at: int) -> bool: ...
     def read(self, stream: str, after: int = 0) -> list[dict[str, Any]]: ...
     def put_projection(self, item: dict[str, Any]) -> None: ...
 
@@ -43,6 +45,8 @@ def fold_session(events: list[dict[str, Any]]) -> dict[str, Any] | None:
             item = dict(e["data"])
         elif item is not None and e["type"] == "AnswerAccepted":
             item.update(status="answered", decision=e["data"]["decision"], answered_at=e["data"]["answered_at"])
+        elif item is not None and e["type"] == "DownCredentialIssued":
+            item.update(down_hash=e["data"]["down_hash"], down_exp=e["data"]["down_exp"])
     return item
 
 
@@ -99,25 +103,63 @@ class DynamoStore:
     def put_projection(self, item: dict[str, Any]) -> None:
         self.client.put_item(TableName=self.name, Item=self._m(item))
 
-    def answer(self, session_id: str, token_hash: str, decision: str, at: int) -> bool:
+    def last_seq(self, stream: str) -> int:
+        page = self.client.query(TableName=self.events, KeyConditionExpression="stream_id = :s",
+                                 ExpressionAttributeValues={":s": {"S": stream}}, ScanIndexForward=False,
+                                 Limit=1, ConsistentRead=True, ProjectionExpression="seq")
+        items = page.get("Items", [])
+        return int(items[0]["seq"]["N"]) if items else 0
+
+    def _update_with_event(self, update: dict[str, Any], stream: str, kind: str, data: dict[str, Any], at: int) -> bool:
+        """Conditional record update plus an event at the next free seq, in one transaction.
+
+        Returns False when the update's own condition fails; retries when only the seq was taken
+        (another writer, such as a FormEvent, appended to the same stream first)."""
         from botocore.exceptions import ClientError
 
-        try:
-            self.client.transact_write_items(TransactItems=[
-                {"Update": {
-                    "TableName": self.name, "Key": {"session_id": {"S": session_id}},
-                    "UpdateExpression": "SET #s = :answered, decision = :d, answered_at = :t",
-                    "ConditionExpression": "token_hash = :h AND #s = :pending AND expires_at > :t",
-                    "ExpressionAttributeNames": {"#s": "status"},
-                    "ExpressionAttributeValues": self._m({":answered": "answered", ":pending": "pending", ":d": decision, ":t": at, ":h": token_hash}),
-                }},
-                self._event(session_stream(session_id), 2, "AnswerAccepted", {"decision": decision, "answered_at": at}, at),
-            ])
-            return True
-        except ClientError as err:
-            if self._cancelled_by_condition(err):
-                return False
-            raise
+        for _ in range(8):
+            seq = self.last_seq(stream) + 1
+            try:
+                self.client.transact_write_items(TransactItems=[{"Update": update}, self._event(stream, seq, kind, data, at)])
+                return True
+            except ClientError as err:
+                reasons = [r.get("Code") for r in (getattr(err, "response", {}).get("CancellationReasons") or [])]
+                if reasons and reasons[0] == "ConditionalCheckFailed":
+                    return False
+                if len(reasons) > 1 and reasons[1] == "ConditionalCheckFailed":
+                    continue
+                if self._cancelled_by_condition(err):
+                    return False
+                raise
+        return False
+
+    def answer(self, session_id: str, token_hash: str, decision: str, at: int) -> bool:
+        return self._update_with_event({
+            "TableName": self.name, "Key": {"session_id": {"S": session_id}},
+            "UpdateExpression": "SET #s = :answered, decision = :d, answered_at = :t",
+            "ConditionExpression": "token_hash = :h AND #s = :pending AND expires_at > :t",
+            "ExpressionAttributeNames": {"#s": "status"},
+            "ExpressionAttributeValues": self._m({":answered": "answered", ":pending": "pending", ":d": decision, ":t": at, ":h": token_hash}),
+        }, session_stream(session_id), "AnswerAccepted", {"decision": decision, "answered_at": at}, at)
+
+    def set_down(self, session_id: str, events_hash: str, down_hash: str, down_exp: int, at: int) -> bool:
+        return self._update_with_event({
+            "TableName": self.name, "Key": {"session_id": {"S": session_id}},
+            "UpdateExpression": "SET down_hash = :dh, down_exp = :de",
+            "ConditionExpression": "events_token_hash = :eh AND #s = :pending AND expires_at > :t",
+            "ExpressionAttributeNames": {"#s": "status"},
+            "ExpressionAttributeValues": self._m({":dh": down_hash, ":de": down_exp, ":eh": events_hash, ":pending": "pending", ":t": at}),
+        }, session_stream(session_id), "DownCredentialIssued", {"down_hash": down_hash, "down_exp": down_exp}, at)
+
+    def append_next(self, stream: str, kind: str, data: dict[str, Any], at: int, max_seq: int | None = None) -> int | None:
+        """Append at the next free seq (optimistic, retried). None when the stream is full or contended."""
+        for _ in range(8):
+            seq = self.last_seq(stream) + 1
+            if max_seq is not None and seq > max_seq:
+                return None
+            if self.append(stream, seq, kind, data, at):
+                return seq
+        return None
 
     def append(self, stream: str, seq: int, kind: str, data: dict[str, Any], at: int) -> bool:
         from botocore.exceptions import ClientError
@@ -200,9 +242,38 @@ class SqliteStore:
             if cur.rowcount != 1:
                 self.db.rollback()
                 return False
-            self._insert_event(session_stream(session_id), 2, "AnswerAccepted", {"decision": decision, "answered_at": at}, at)
+            self._insert_event(session_stream(session_id), self._next_seq(session_stream(session_id)), "AnswerAccepted",
+                               {"decision": decision, "answered_at": at}, at)
             self.db.commit()
             return True
+
+    def _next_seq(self, stream: str) -> int:
+        return int(self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE stream_id = ?", (stream,)).fetchone()[0]) + 1
+
+    def set_down(self, session_id: str, events_hash: str, down_hash: str, down_exp: int, at: int) -> bool:
+        with self.lock:
+            row = self.db.execute("SELECT item FROM sessions WHERE session_id = ? AND status = 'pending' AND expires_at > ?",
+                                  (session_id, at)).fetchone()
+            if not row:
+                return False
+            item = json.loads(row[0])
+            if item.get("events_token_hash") != events_hash:
+                return False
+            item.update(down_hash=down_hash, down_exp=down_exp)
+            self.db.execute("UPDATE sessions SET item = ? WHERE session_id = ?", (json.dumps(item), session_id))
+            self._insert_event(session_stream(session_id), self._next_seq(session_stream(session_id)), "DownCredentialIssued",
+                               {"down_hash": down_hash, "down_exp": down_exp}, at)
+            self.db.commit()
+            return True
+
+    def append_next(self, stream: str, kind: str, data: dict[str, Any], at: int, max_seq: int | None = None) -> int | None:
+        with self.lock:
+            seq = self._next_seq(stream)
+            if max_seq is not None and seq > max_seq:
+                return None
+            self._insert_event(stream, seq, kind, data, at)
+            self.db.commit()
+            return seq
 
     def _insert_event(self, stream: str, seq: int, kind: str, data: dict[str, Any], at: int) -> None:
         self.db.execute("INSERT INTO events (stream_id, seq, type, data, at, ttl) VALUES (?,?,?,?,?,?)",

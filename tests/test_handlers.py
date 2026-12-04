@@ -19,7 +19,8 @@ def create(**over: Any) -> tuple[str, str]:
     r = agent_handler.handler(ev("POST", "/sessions", {"html": "<button onclick=\"decide('yes')\">Yes</button>", **over}), None)
     assert r["statusCode"] == 201, r
     b = json.loads(r["body"])
-    return b["session"], b["url"].split("#t=")[1]
+    frag = dict(p.split("=", 1) for p in b["url"].split("#", 1)[1].split("&"))
+    return b["session"], frag["t"]
 
 
 def answer(sid: str, token: str, decision: str = "yes") -> dict:

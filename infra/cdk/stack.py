@@ -28,6 +28,7 @@ from aws_cdk import (
     aws_budgets as budgets,
     aws_dynamodb as dynamodb,
     aws_iam as iam,
+    aws_iot as iot,
     aws_lambda as lambda_,
     aws_logs as logs,
     aws_s3 as s3,
@@ -80,6 +81,44 @@ class HeyHumanStack(Stack):
         env = {"TABLE": table.table_name, "EVENTS_TABLE": events.table_name, "TOPIC_PREFIX": prefix}
         topic_arn = f"arn:aws:iot:{self.region}:{self.account}:topic/{prefix}/*"
 
+        # Down channel (spike): the host page subscribes over MQTT-over-WebSocket with a per-session
+        # credential. This authorizer checks it against the session record and returns a policy for
+        # that session's down topic only (subscribe/receive, no publish).
+        iot_arn_prefix = f"arn:aws:iot:{self.region}:{self.account}"
+        authorizer_name = f"{prefix}-down"
+        authorizer_fn = lambda_.Function(
+            self,
+            "DownAuthorizerFn",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="down_authorizer.handler",
+            code=code,
+            memory_size=256,
+            timeout=Duration.seconds(5),
+            environment={**env, "IOT_ARN_PREFIX": iot_arn_prefix},
+            reserved_concurrent_executions=(int(self.node.try_get_context("authorizerConcurrency"))
+                                            if self.node.try_get_context("authorizerConcurrency") else None),
+            log_group=logs.LogGroup(
+                self, "DownAuthorizerLogs", retention=logs.RetentionDays.TWO_WEEKS, removal_policy=RemovalPolicy.DESTROY
+            ),
+        )
+        authorizer_fn.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:GetItem"], resources=[table.table_arn]))
+        authorizer = iot.CfnAuthorizer(
+            self,
+            "DownAuthorizer",
+            authorizer_name=authorizer_name,
+            authorizer_function_arn=authorizer_fn.function_arn,
+            # The credential is a random 256-bit value checked against a stored hash, so IoT token
+            # signing adds nothing to authorization; it would only pre-filter junk before Lambda runs.
+            signing_disabled=True,
+            status="ACTIVE",
+            enable_caching_for_http=False,
+        )
+        authorizer_fn.add_permission(
+            "IotInvoke",
+            principal=iam.ServicePrincipal("iot.amazonaws.com"),
+            source_arn=authorizer.attr_arn,
+        )
+
         human_fn = lambda_.Function(
             self,
             "HumanFn",
@@ -88,7 +127,7 @@ class HeyHumanStack(Stack):
             code=code,
             memory_size=256,
             timeout=Duration.seconds(10),
-            environment=env,
+            environment={**env, "DOWN_AUTHORIZER": authorizer_name},
             log_group=logs.LogGroup(
                 self, "HumanLogs", retention=logs.RetentionDays.TWO_WEEKS, removal_policy=RemovalPolicy.DESTROY
             ),
@@ -99,7 +138,9 @@ class HeyHumanStack(Stack):
         human_fn.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:PutItem", "dynamodb:Query"], resources=[events.table_arn])
         )
+        # Publishes the answer (…/response) and page events (…/up).
         human_fn.add_to_role_policy(iam.PolicyStatement(actions=["iot:Publish"], resources=[topic_arn]))
+        human_fn.add_to_role_policy(iam.PolicyStatement(actions=["iot:DescribeEndpoint"], resources=["*"]))
         # Public by design: the human opens the link on any device. Answers need the one-time token.
         human_url = human_fn.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
 
@@ -122,6 +163,8 @@ class HeyHumanStack(Stack):
         agent_fn.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:PutItem", "dynamodb:Query"], resources=[events.table_arn])
         )
+        # Publishes agent payloads to …/{session}/down.
+        agent_fn.add_to_role_policy(iam.PolicyStatement(actions=["iot:Publish"], resources=[topic_arn]))
         # Only callers with SigV4 credentials and the policy below can create questions or read answers.
         agent_url = agent_fn.add_function_url(auth_type=lambda_.FunctionUrlAuthType.AWS_IAM)
 
@@ -185,3 +228,4 @@ class HeyHumanStack(Stack):
         CfnOutput(self, "HumanUrl", value=human_url.url)
         CfnOutput(self, "AgentPolicyArn", value=agent_policy.managed_policy_arn)
         CfnOutput(self, "TopicPrefix", value=prefix)
+        CfnOutput(self, "DownAuthorizerName", value=authorizer_name)
